@@ -1,0 +1,30 @@
+{
+  "name": "@shijiu/dsh-subagent-acp-live",
+  "version": "0.1.0",
+  "description": "Fork of @deepseek-ai/dsh-subagent-acp that mirrors the child agent's transcript into a session-owned background job, so intermediate steps are observable while the run is in flight",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./tool": "./lib/tool.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/mirror.js",
+    "lib/tool.js",
+    "README.md"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "@agentclientprotocol/sdk": "1.4.0",
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-brand": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-subagent": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-subprocess": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-timeout": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  }
+}
