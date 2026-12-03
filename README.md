@@ -11,13 +11,15 @@
 
 ## 效果
 
-- 模型侧多一个 `codebuddy` 工具：给一个自包含任务，父轮次等它跑完，拿到最终回答。
+- 模型侧多一个 `codebuddy` 工具：给一个自包含任务，父轮次等它跑完，拿到最终回答。每个 DSH 会话自动绑定一个 CodeBuddy 会话，后续调用默认续用（并发会话各续各的）；传 `newSession: true` 新开，传 `sessionId` 显式续接指定对话（dsh 重启后绑定丢失时用）。历史保留（进程内复用，进程没了用 ACP `session/load` 冷恢复）。
 - 每次委派在父会话页头生成一个可点击的子代理条目。点进去是标准对话页：任务文本、思考、每次工具调用（Read / Edit / Shell / Search …）与输出、最终回答。
 - 会话级后台任务 `acp-agent` 同步输出流水；`live: false` 时不注册。
 
 ## 安装
 
 插件侧：见 [`subagent-acp-live/README.md`](subagent-acp-live/README.md)。
+
+Linux 上可直接在 profile 里登记目录依赖后，用 `plugin_manager` 的 `install_bundle`（绝对包目录）安装；不要手写 `cordis.yml`。
 
 启动器放到 `~/.dsh/bin/codebuddy-acp.mjs`。查找 CLI 的顺序：`CODEBUDDY_CLI_BIN` → `node` 所在目录的全局 `node_modules` → PATH 上每个目录的 `node_modules` → `%APPDATA%\npm` → `~/AppData/Roaming/npm` → `/usr/local/lib`。
 

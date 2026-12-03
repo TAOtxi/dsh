@@ -6,6 +6,7 @@ import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION, client, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import { brandString } from "@deepseek-ai/dsh-brand";
 import { mirrorSinkFor } from "./mirror.js";
+import { AcpConnection } from "./acp.js";
 //#region lib/types/run.js
 /**
 * Fresh-process ACP subagent client. Drives one child session and owns cancellation and
@@ -727,11 +728,185 @@ var AcpProvider = class {
 		});
 	}
 };
+/** Idle window after which a warm ACP conversation is disposed; a later prompt cold-resumes it. */
+const CONVERSATION_IDLE_MS = 6e5;
+/**
+* Multi-turn ACP conversations behind the `codebuddy` tool.
+*
+* One warm child per conversation, serialized prompts, and `session/load`
+* resume when the child is gone. The provider above stays one-shot; this path
+* exists so a tool outcome can be continued with a `sessionId`.
+*/
+class AcpConversations {
+	constructor(ctx, config) {
+		this.ctx = ctx;
+		this.config = config;
+		this.entries = new Map();
+		this.closed = false;
+	}
+	spec(cwd) {
+		return {
+			command: this.config.command,
+			args: this.config.args,
+			cwd,
+			env: this.config.env,
+			permission: this.config.permission,
+			disposeEofGraceMs: this.config.disposeEofGraceMs,
+			disposeGraceMs: this.config.disposeGraceMs
+		};
+	}
+	async spawn(cwd) {
+		return new AcpConnection(this.spec(cwd)).start();
+	}
+	/**
+	* Prompt one conversation: reuse a warm child, cold-resume a known session, or start fresh.
+	* @param {{sessionId?: string, cwd: string, text: string, onUpdate?: (update: any) => void, signal?: AbortSignal}} request - one prompt turn.
+	* @returns {Promise<{sessionId: string, stopReason: string, resumed: boolean}>} the settled turn.
+	*/
+	async ask(request) {
+		if (this.closed) throw new Error("codebuddy conversations are shut down");
+		if (request.signal?.aborted === true) throw new Error("prompt aborted before it started");
+		let entry = request.sessionId === void 0 ? void 0 : this.entries.get(request.sessionId);
+		if (entry !== void 0 && (entry.connection.closed || entry.connection.exited)) {
+			this.entries.delete(request.sessionId);
+			entry = void 0;
+		}
+		let resumed = false;
+		if (entry === void 0 && request.sessionId !== void 0) {
+			const outcome = await this.resolve(request.sessionId, request.cwd);
+			entry = outcome.entry;
+			resumed = true;
+		}
+		if (entry === void 0) {
+			const connection = await this.spawn(request.cwd);
+			if (this.closed) {
+				await connection.dispose().catch(() => {});
+				throw new Error("codebuddy conversations are shut down");
+			}
+			try {
+				await connection.newSession(request.cwd);
+			} catch (error) {
+				await connection.dispose().catch(() => {});
+				throw error;
+			}
+			if (this.closed) {
+				await connection.dispose().catch(() => {});
+				throw new Error("codebuddy conversations are shut down");
+			}
+			entry = { connection, cwd: request.cwd };
+			this.entries.set(connection.sessionId, entry);
+		}
+		const release = await this.lock(entry);
+		const sessionId = entry.connection.sessionId;
+		try {
+			this.disarm(entry);
+			const result = await entry.connection.prompt(request.text, request.onUpdate, request.signal);
+			this.armIdle(sessionId, entry);
+			return { sessionId, stopReason: acpStopReason(result.stopReason), resumed };
+		} catch (error) {
+			this.drop(sessionId, entry);
+			throw error;
+		} finally {
+			release();
+		}
+	}
+	/**
+	* Cold-resume one session, sharing a single spawn across concurrent prompts.
+	* @param {string} sessionId - session to re-attach.
+	* @param {string} cwd - child working directory.
+	* @returns {Promise<{entry: any}>} the ready conversation entry.
+	*/
+	async resolve(sessionId, cwd) {
+		const present = this.entries.get(sessionId);
+		if (present !== void 0) {
+			if (!present.connection.closed && !present.connection.exited) return { entry: present };
+			this.entries.delete(sessionId);
+		}
+		this.creating ??= /* @__PURE__ */ new Map();
+		let pending = this.creating.get(sessionId);
+		if (pending === void 0) {
+			pending = (async () => {
+				const connection = await this.spawn(cwd);
+				try {
+					await connection.loadSession(sessionId, cwd);
+				} catch (error) {
+					await connection.dispose().catch(() => {});
+					throw error;
+				}
+				if (this.closed) {
+					await connection.dispose().catch(() => {});
+					throw new Error("codebuddy conversations are shut down");
+				}
+				const entry = { connection, cwd };
+				this.entries.set(sessionId, entry);
+				return entry;
+			})();
+			this.creating.set(sessionId, pending);
+			const settle = () => {
+				if (this.creating?.get(sessionId) === pending) this.creating.delete(sessionId);
+			};
+			pending.then(settle, settle);
+		}
+		return { entry: await pending };
+	}
+	async lock(entry) {
+		const previous = entry.queue ?? Promise.resolve();
+		let release;
+		entry.queue = new Promise((resolve) => {
+			release = resolve;
+		});
+		await previous.catch(() => {});
+		return () => {
+			if (release !== void 0) {
+				release();
+				release = void 0;
+			}
+		};
+	}
+	armIdle(sessionId, entry) {
+		this.disarm(entry);
+		entry.timer = setTimeout(() => {
+			entry.timer = void 0;
+			if (this.entries.get(sessionId) !== entry) return;
+			this.entries.delete(sessionId);
+			entry.connection.dispose().catch((error) => {
+				this.ctx.logger.warn(`subagent-acp-live: idle conversation dispose failed: ${error?.message ?? error}`);
+			});
+		}, CONVERSATION_IDLE_MS);
+		if (typeof entry.timer.unref === "function") entry.timer.unref();
+	}
+	disarm(entry) {
+		if (entry.timer !== void 0) {
+			clearTimeout(entry.timer);
+			entry.timer = void 0;
+		}
+	}
+	drop(sessionId, entry) {
+		this.disarm(entry);
+		if (sessionId !== void 0 && this.entries.get(sessionId) === entry) this.entries.delete(sessionId);
+		entry.connection.dispose().catch(() => {});
+	}
+	disposeAll() {
+		this.closed = true;
+		const pending = [];
+		for (const entry of [...this.entries.values()]) {
+			this.disarm(entry);
+			pending.push(entry.connection.dispose().catch(() => {}));
+		}
+		this.entries.clear();
+		return Promise.all(pending);
+	}
+}
 function apply(ctx, config) {
 	const resolved = config;
 	assertPositiveFinite("disposeEofGraceMs", resolved.disposeEofGraceMs);
 	assertPositiveFinite("disposeGraceMs", resolved.disposeGraceMs);
 	ctx.subagents.registerProvider(new AcpProvider(resolved.providerName, ctx, resolved));
+	const conversations = new AcpConversations(ctx, resolved);
+	ctx.effect(() => {
+		const unprovide = ctx.provide("codebuddyAcp", conversations);
+		return () => Promise.all([Promise.resolve(unprovide()).catch(() => {}), conversations.disposeAll()]);
+	});
 }
 //#endregion
 export { Config, apply, inject, name };

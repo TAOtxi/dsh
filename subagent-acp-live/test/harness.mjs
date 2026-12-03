@@ -38,13 +38,23 @@ const config = {
   disposeGraceMs: 3000,
 }
 
+const services = new Map()
+
 let provider
 const ctx = {
   logger: {
     info: (m) => console.log('[info]', m),
     warn: (m, e) => console.log('[warn]', m, e ?? ''),
   },
-  get: (name) => (name === 'jobs' ? fakeJobs : undefined),
+  effect: (execute) => {
+    const dispose = execute()
+    return { dispose }
+  },
+  provide: (name, value) => {
+    services.set(name, value)
+    return () => { services.delete(name) }
+  },
+  get: (name) => (name === 'jobs' ? fakeJobs : services.get(name)),
   subagents: { registerProvider: (p) => { provider = p } },
   subprocess: {
     spawn(spec) {

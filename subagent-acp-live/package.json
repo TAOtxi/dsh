@@ -1,19 +1,27 @@
 {
   "name": "@shijiu/dsh-subagent-acp-live",
-  "version": "0.1.0",
-  "description": "Fork of @deepseek-ai/dsh-subagent-acp that mirrors the child agent's transcript into a session-owned background job, so intermediate steps are observable while the run is in flight",
+  "version": "0.3.0",
+  "description": "CodeBuddy CLI as an observable dsh subagent: ACP provider plus a synchronous codebuddy tool that mirrors the child transcript into an openable child session",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./tool": "./lib/tool.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/index.js",
+    "lib/acp.js",
     "lib/mirror.js",
     "lib/tool.js",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
     "README.md"
   ],
   "license": "MIT",
@@ -26,5 +34,10 @@
     "@deepseek-ai/dsh-timeout": "0.2.2-rc.5",
     "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
     "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }

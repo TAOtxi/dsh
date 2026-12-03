@@ -9,9 +9,24 @@
 | 入口 | 插件名 | 作用 |
 | --- | --- | --- |
 | `.` | `subagent-acp-live` | ACP provider，附带把流水写进会话级后台任务（`kind: acp-agent`） |
-| `./tool` | `tool-codebuddy` | 面向模型的 `codebuddy` 工具：起一次 ACP 轮次，并把它镜像成子 Session |
+| `./tool` | `tool-codebuddy` | 面向模型的 `codebuddy` 工具：起一轮 ACP、续接同一会话，并把它镜像成子 Session |
 
 `codebuddy` 是**同步**工具：等子进程跑完才返回它的最终回答，父级不需要 `wait_agent`。
+
+## 多轮续聊
+
+每个 DSH 会话会自动绑定一个 CodeBuddy 会话：第一次调用 `codebuddy` 新建会话，成功后把 `sessionId` 与 cwd 记在当前 DSH 会话名下；同一 DSH 会话内后续调用（不传 `sessionId`）默认续用它，不需要手动复制 id。
+
+- 自动绑定：绑定只存在进程内存里，最多 64 条，按 LRU 淘汰最旧；dsh 重启后绑定丢失，需要续聊时显式传之前的 `sessionId`（每次返回值里都带）。
+- 并发隔离：绑定按 DSH 会话区分，多个 DSH 会话并发运行时各续各的，不会串到「最近一次」；同一 DSH 会话内的调用按到达顺序串行，不同 DSH 会话之间保持并行。
+- 新开会话：传 `newSession: true` 忽略已有绑定，重新起一个 CodeBuddy 会话，成功后覆盖绑定。
+- 显式续聊：传 `sessionId` 时以它为准（并覆盖绑定），用于指定某个特定对话。
+- 进程内：ACP 子进程保持存活，后续 prompt 复用同一个 session；一轮结束到下一轮之间串行排队。
+- 空闲 10 分钟后自动回收子进程（`CONVERSATION_IDLE_MS`），下次调用对同一 `sessionId` 走冷恢复。
+- 冷恢复：新进程 `initialize` 后调用 ACP `session/load`（CodeBuddy 声明 `loadSession: true`），回放历史后再 prompt；进程重启不影响。
+- 冷恢复失败：隐式续聊且需要冷恢复（进程里没有这个会话）而恢复失败时，删除该 DSH 会话的绑定并在错误里提示改用 `newSession: true` 新开；暖会话里的一轮失败或用户中断不删绑定，下次调用会再试。显式 `sessionId` 失败不删绑定。
+- 镜像：同一段对话的后续轮次追加到同一个子 Session（`turn/start` 递增），页头目录仍是一条记录，点开能看到完整多轮。
+- 冷恢复时若镜像记录已丢，会新建一条子会话，历史以 CodeBuddy 返回为准。
 
 ## 镜像出来的子 Session
 
@@ -54,13 +69,22 @@
 
 ## 安装
 
-包目录为仓库里的 `subagent-acp-live/`，profile 里用目录联接挂载：
+Linux / macOS（本次实际安装方式）：profile 的 `node_modules/@shijiu/dsh-subagent-acp-live` 软链到仓库目录，
+
+```sh
+mkdir -p ~/.dsh/profiles/web/node_modules/@shijiu
+ln -sfn <仓库路径>/subagent-acp-live ~/.dsh/profiles/web/node_modules/@shijiu/dsh-subagent-acp-live
+```
+
+`package.json` 的 `dependencies` 登记 `"@shijiu/dsh-subagent-acp-live": "link:<仓库路径>/subagent-acp-live"`，再把包名加进 `dsh.profile.bundles`。包自带 `cordis.patch.yml`，`dsh.bundle.patch` 指向它，装载时自动插入两条插件行。
+
+也可以直接用插件管理器的 `install_bundle`（target 传绝对包目录）：它负责 `pnpm add`、校验 bundle、写入 `bundles` 并热重载，失败会回滚。
+
+Windows 下用目录联接：
 
 ```powershell
 New-Item -ItemType Junction -Path "$HOME\.dsh\profiles\web\node_modules\@shijiu\dsh-subagent-acp-live" -Target "<仓库路径>\subagent-acp-live"
 ```
-
-`~/.dsh/profiles/web/package.json` 的 `dependencies` 里登记 `"@shijiu/dsh-subagent-acp-live": "file:<仓库路径>/subagent-acp-live"`。
 
 profile patch（`~/.dsh/profiles/web/cordis.patch.yml`）：
 

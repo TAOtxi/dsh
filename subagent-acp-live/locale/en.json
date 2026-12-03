@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "CodeBuddy subagent",
+    "description": "Delegates one self-contained task to the CodeBuddy CLI over ACP and mirrors every step (thoughts, tool calls, output) into an openable child conversation.",
+    "detail": "docs/DETAIL.md"
+  }
+}

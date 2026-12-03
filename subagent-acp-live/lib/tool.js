@@ -7,6 +7,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { isAbsolute, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { registerMirrorSink } from './mirror.js'
@@ -40,6 +41,89 @@ const KIND_NAMES = {
   fetch: 'Fetch',
   switch_mode: 'Mode',
   other: 'Tool',
+}
+
+/** Child-session mirrors kept per CodeBuddy session id. */
+const conversations = new Map()
+/** CodeBuddy conversation bound to each DSH session id. */
+const bindings = new Map()
+/** Per-DSH-session tool queues, so one session's turns open and finish in order. */
+const sessionQueues = new Map()
+/** Upper bound on retained continuation records. */
+const MAX_CONVERSATIONS = 32
+/** Upper bound on retained DSH-session bindings. */
+const MAX_BINDINGS = 64
+
+/**
+ * Run one tool call after every earlier call for the same DSH session settles.
+ * @param {string | undefined} dshSessionId - the calling DSH session id.
+ * @param {() => Promise<any>} run - the tool call body.
+ * @returns {Promise<any>} the body's result.
+ */
+async function serializeSession(dshSessionId, run) {
+  if (dshSessionId === undefined) return run()
+  const previous = sessionQueues.get(dshSessionId) ?? Promise.resolve()
+  let release
+  const current = new Promise((resolve) => { release = resolve })
+  sessionQueues.set(dshSessionId, current)
+  await previous.catch(() => {})
+  try {
+    return await run()
+  } finally {
+    release()
+    if (sessionQueues.get(dshSessionId) === current) sessionQueues.delete(dshSessionId)
+  }
+}
+
+/**
+ * Bind one CodeBuddy conversation to a DSH session, evicting the oldest binding.
+ * @param {string | undefined} dshSessionId - the calling DSH session id.
+ * @param {{sessionId: string, cwd: string}} binding - conversation to reuse next turn.
+ */
+function bindSession(dshSessionId, binding) {
+  if (typeof dshSessionId !== 'string' || dshSessionId.length === 0) return
+  bindings.delete(dshSessionId)
+  bindings.set(dshSessionId, binding)
+  while (bindings.size > MAX_BINDINGS) {
+    const oldest = bindings.keys().next().value
+    if (oldest === undefined) break
+    bindings.delete(oldest)
+  }
+}
+
+/**
+ * Resolve a requested working directory against the session that owns it.
+ * @param {string | undefined} requested - model-supplied cwd, absolute or relative.
+ * @param {string | undefined} base - the conversation or parent session cwd.
+ * @returns {string | undefined} an absolute cwd when a base is known.
+ */
+function resolveCwd(requested, base) {
+  if (requested === undefined) return base
+  return isAbsolute(requested) ? requested : resolve(base ?? process.cwd(), requested)
+}
+
+/**
+ * Keep one continuation record, evicting the least recently used idle ones.
+ * @param {string} sessionId - CodeBuddy ACP session id.
+ * @param {{child: any, stored: any, mirror: SessionMirror, cwd: string, busy?: boolean}} record - child session mirror.
+ */
+function remember(sessionId, record) {
+  conversations.delete(sessionId)
+  conversations.set(sessionId, record)
+  while (conversations.size > MAX_CONVERSATIONS) {
+    let oldest
+    for (const [id, item] of conversations) {
+      if (item.busy !== true) {
+        oldest = id
+        break
+      }
+    }
+    if (oldest === undefined) break
+    const evicted = conversations.get(oldest)
+    conversations.delete(oldest)
+    evicted?.mirror.close()
+    evicted?.stored?.close?.().catch(() => {})
+  }
 }
 
 /**
@@ -131,7 +215,7 @@ class SessionMirror {
     this.ctx = ctx
     this.session = session
     this.options = options
-    this.turn = 1
+    this.turn = 0
     this.step = 1
     this.text = ''
     this.thought = ''
@@ -161,6 +245,12 @@ class SessionMirror {
    * @param {string} title - short task label.
    */
   open(prompt, title) {
+    this.turn += 1
+    this.step = 1
+    this.text = ''
+    this.thought = ''
+    this.lastFlushed = ''
+    this.calls.clear()
     this.write('turn/start', { turn: this.turn })
     this.write('subagent/descriptor', {
       version: 3,
@@ -171,7 +261,7 @@ class SessionMirror {
     this.write('step/start', { turn: this.turn, step: this.step })
     const message = { role: 'user', content: [{ type: 'text', text: prompt }], source: { kind: 'user' }, id: randomUUID() }
     const event = this.write('user/message', message, { surfaceOp: 'append' })
-    if (event !== undefined && title.length > 0) {
+    if (event !== undefined && title.length > 0 && this.turn === 1) {
       this.write('session/title', { title, messageSeqs: [event.seq], source: { kind: 'fallback' } })
     }
   }
@@ -326,7 +416,6 @@ class SessionMirror {
    */
   finish(result) {
     if (this.closed) return
-    this.closed = true
     this.flush()
     const output = (result.output ?? []).map(blockText).filter(text => text.length > 0).join('\n')
     if (output.length > 0 && output.trim() !== (this.lastFlushed ?? '')) {
@@ -362,6 +451,16 @@ class SessionMirror {
     }
     this.write('step/end', { turn: this.turn, step: this.step })
     this.write('turn/end', { turn: this.turn, reason: { kind: 'completed' } })
+    this.calls.clear()
+  }
+
+  /** Stop accepting updates for good (the child session is gone). */
+  close() {
+    this.closed = true
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
   }
 }
 
@@ -380,12 +479,29 @@ export function apply(ctx, config) {
     provider,
   }
 
+  ctx.effect(() => () => {
+    const pending = []
+    for (const record of conversations.values()) {
+      record.mirror.close()
+      const close = record.stored?.close?.()
+      if (close !== undefined) pending.push(close.catch(() => {}))
+    }
+    conversations.clear()
+    sessionQueues.clear()
+    bindings.clear()
+    return Promise.all(pending)
+  })
+
   ctx.effect(() => ctx.tools.register(defineTool({
     name: toolName,
     description:
-      'Delegate a self-contained task to a CodeBuddy agent running in its own process with its own tools. '
-      + 'It works in the Session working directory and returns only its final answer. '
-      + 'The run is recorded as a child Session you can inspect afterwards; do not restate the task elsewhere.',
+      'Delegate a task to a CodeBuddy agent running in its own process with its own tools, or continue an earlier '
+      + 'CodeBuddy conversation. It works in the Session working directory and returns only its final answer. '
+      + 'By default, later calls in the same DSH session automatically continue the CodeBuddy conversation this session '
+      + 'is already bound to, so a session keeps its own history and concurrent DSH sessions never share one. '
+      + 'Pass newSession: true to start a fresh conversation; pass an explicit sessionId (returned by every call) to '
+      + 'continue a specific conversation, including one from before a DSH restart. The run is recorded as a child '
+      + 'Session you can inspect afterwards; do not restate the task elsewhere.',
     parameters: {
       description: {
         type: 'string',
@@ -401,84 +517,133 @@ export function apply(ctx, config) {
         type: 'string',
         description: 'Initial child working directory; relative paths use your current directory.',
       },
+      sessionId: {
+        type: 'string',
+        description: 'Continue the earlier CodeBuddy conversation with this sessionId; overrides the conversation remembered for this DSH session.',
+      },
+      newSession: {
+        type: 'boolean',
+        description: 'Start a fresh CodeBuddy conversation for this DSH session instead of continuing the remembered one; ignored when sessionId is given.',
+      },
     },
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const parent = exec.agent
       if (parent === undefined) throw new Error(`${toolName} requires a calling agent`)
+      const manager = ctx.get('codebuddyAcp')
+      if (manager === undefined) throw new Error(`${toolName}: the codebuddy ACP provider row is not enabled`)
       const parentSession = parent.session
-      const depth = parentSession.header.delegationDepth ?? 0
+      return serializeSession(parentSession.id, async () => {
+        if (exec.signal.aborted) throw new Error(`${toolName}: aborted before start`)
+        const depth = parentSession.header.delegationDepth ?? 0
 
-      let child
-      let mirror
-      let stored
-      const label = `codebuddy:${randomUUID()}`
-      if (mirrorEnabled) {
+        const explicit = args.sessionId !== undefined
+        const binding = bindings.get(parentSession.id)
+        const resuming = !explicit && args.newSession !== true && binding !== undefined
+        const sessionId = explicit ? args.sessionId : resuming ? binding.sessionId : undefined
+
+        let record = sessionId === undefined ? undefined : conversations.get(sessionId)
+        if (record !== undefined && record.mirror.closed) record = undefined
+        const baseCwd = resuming ? binding.cwd : record?.cwd ?? parentSession.header.cwd
+        const cwd = resolveCwd(args.cwd, baseCwd)
+        const label = `codebuddy:${randomUUID()}`
+        let child = record?.child
+        let stored = record?.stored
+        let mirror = record?.mirror
+        let created = false
+        if (record !== undefined) record.busy = true
+
+        if (mirror === undefined && mirrorEnabled) {
+          try {
+            child = ctx.sessions.create(`session-${randomUUID()}`, {
+              meta: {
+                ...parentSession.header.cwd === undefined ? {} : { cwd: parentSession.header.cwd },
+                parentSession: parentSession.id,
+                origin: 'subagent',
+                delegationDepth: depth + 1,
+              },
+            })
+            const persistence = ctx.get('sessionPersistence')
+            if (persistence !== undefined) stored = await persistence.create(child.header)
+            mirror = new SessionMirror(ctx, child, options)
+            parentSession.append('subagent/catalog', {
+              version: 1,
+              childId: child.id,
+              childCreatedAt: child.header.createdAt,
+              mode: 'one-shot',
+              label: args.description,
+            })
+          } catch (error) {
+            ctx.logger.warn(`tool-codebuddy: mirror unavailable: ${error?.message ?? error}`)
+            if (stored !== undefined) await stored.close().catch(() => {})
+            child = undefined
+            stored = undefined
+            mirror = undefined
+          }
+          created = mirror !== undefined
+        }
+
+        let detach = () => {}
+        const chunks = []
         try {
-          child = ctx.sessions.create(`session-${randomUUID()}`, {
-            meta: {
-              ...parentSession.header.cwd === undefined ? {} : { cwd: parentSession.header.cwd },
-              parentSession: parentSession.id,
-              origin: 'subagent',
-              delegationDepth: depth + 1,
+          mirror?.open(args.prompt, args.description)
+          detach = mirror === undefined ? () => {} : registerMirrorSink(label, mirror)
+          const outcome = await manager.ask({
+            sessionId,
+            cwd,
+            text: args.prompt,
+            signal: exec.signal,
+            onUpdate: (update) => {
+              mirror?.onUpdate(update)
+              if (update?.sessionUpdate === 'agent_message_chunk' && typeof update.content?.text === 'string') {
+                chunks.push(update.content.text)
+              }
             },
           })
-          const persistence = ctx.get('sessionPersistence')
-          if (persistence !== undefined) stored = await persistence.create(child.header)
-          mirror = new SessionMirror(ctx, child, options)
-          mirror.open(args.prompt, args.description)
-          parentSession.append('subagent/catalog', {
-            version: 1,
-            childId: child.id,
-            childCreatedAt: child.header.createdAt,
-            mode: 'one-shot',
-            label: args.description,
-          })
+          const text = chunks.join('')
+          mirror?.finish({ output: text.length > 0 ? [{ type: 'text', text }] : [], stopReason: outcome.stopReason })
+          if (mirror !== undefined && child !== undefined) {
+            remember(outcome.sessionId, { child, stored, mirror, cwd })
+          }
+          bindSession(parentSession.id, { sessionId: outcome.sessionId, cwd })
+          return {
+            sessionId: outcome.sessionId,
+            output: text.length > 0 ? text : `(no answer; ${outcome.stopReason})`,
+            stopReason: outcome.stopReason,
+          }
         } catch (error) {
-          ctx.logger.warn(`tool-codebuddy: mirror unavailable: ${error?.message ?? error}`)
-          child = undefined
-          mirror = undefined
+          let failure = error
+          // Only a failed cold resume condemns the binding: a warm-turn failure (or an abort)
+          // leaves the conversation resumable, and the next call will retry it.
+          if (resuming && !exec.signal.aborted && record === undefined) {
+            bindings.delete(parentSession.id)
+            const message = error instanceof Error ? error.message : String(error)
+            failure = new Error(`${message}; the remembered CodeBuddy session could not be resumed, retry with newSession: true to start a fresh one`)
+            failure.cause = error
+          }
+          mirror?.finish({ stopReason: exec.signal.aborted ? 'aborted' : 'error', diagnostic: failure?.message ?? String(failure) })
+          if (created) {
+            mirror?.close()
+            if (stored !== undefined) await stored.close().catch(() => {})
+          }
+          throw failure
+        } finally {
+          if (record !== undefined) record.busy = false
+          detach()
         }
-      }
-
-      const detach = mirror === undefined ? () => {} : registerMirrorSink(label, mirror)
-      let activation
-      try {
-        activation = await ctx.subagents.startActivation({
-          provider,
-          label,
-          prompt: [{ type: 'text', text: args.prompt }],
-          parent,
-          signal: exec.signal,
-          delivery: 'caller',
-          ...args.cwd === undefined ? {} : { cwd: args.cwd },
-        })
-        const result = await activation.result
-        mirror?.finish(result)
-        const output = (result.output ?? []).map(blockText).filter(text => text.length > 0).join('\n')
-        return {
-          output: output.length > 0 ? output : `(no answer; ${result.stopReason ?? 'unknown'})`,
-          stopReason: String(result.stopReason ?? 'unknown'),
-        }
-      } catch (error) {
-        mirror?.finish({ stopReason: exec.signal.aborted ? 'aborted' : 'error', diagnostic: error?.message ?? String(error) })
-        throw error
-      } finally {
-        detach()
-        if (activation !== undefined) await activation.dispose().catch(() => {})
-        if (stored !== undefined) await stored.close().catch(() => {})
-      }
+      })
     },
     output: {
       schema: {
         type: 'object',
         additionalProperties: false,
         properties: {
+          sessionId: { type: 'string', required: true },
           output: { type: 'string', required: true },
           stopReason: { type: 'string', required: true },
         },
       },
-      render: (_args, value) => [{ type: 'text', text: value.output }],
+      render: (_args, value) => [{ type: 'text', text: `sessionId: ${value.sessionId}\n${value.output}` }],
     },
   })), 'tool-codebuddy register')
 }

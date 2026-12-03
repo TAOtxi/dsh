@@ -1,0 +1,28 @@
+# Bundle patch for the CodeBuddy ACP bridge.
+#
+# The provider row mounts the ACP backend; the tool row exposes one synchronous
+# `codebuddy` tool to the model. Both live at the profile root, so a new session
+# sees the tool and the parent session header lists each delegated run.
+- insert:
+    - id: subagent-codebuddy
+      name: "@shijiu/dsh-subagent-acp-live"
+      config:
+        providerName: codebuddy
+        command: node
+        args:
+          - /home/taotxi/Work/dsh-repo/launcher/codebuddy-acp.mjs
+          - --acp
+          - --permission-mode
+          - acceptEdits
+        permission: allow
+        live: true
+        env:
+          CODEBUDDY_CLI_BIN: /usr/local/lib/nodejs/node-v24.22.3-linux-x64/lib/node_modules/@tencent-ai/codebuddy-code/bin/codebuddy
+    - id: tool-codebuddy
+      name: "@shijiu/dsh-subagent-acp-live/tool"
+      config:
+        provider: codebuddy
+        toolName: codebuddy
+        mirror: true
+        textFlushMs: 600
+        outputCap: 4000
